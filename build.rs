@@ -419,8 +419,8 @@ const CAT_TRACKING: u64 = 4;
 const CAT_GAMBLING: u64 = 8;
 const CAT_ADULT: u64 = 16;
 const CAT_LISTED: u64 = 32;
-// 64 and 128 are reserved.
-const CAT_IP_TRACE: u64 = 256;
+// 64, 128 and 256 are reserved.
+const CAT_IP_TRACE: u64 = 512;
 
 /// IP address lookup and geolocation hosts. Same file lib.rs exports as
 /// `IP_TRACE_HOSTS`.

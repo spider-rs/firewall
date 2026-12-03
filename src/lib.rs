@@ -116,8 +116,8 @@ pub const CAT_REFUSED: u64 = CAT_BAD | CAT_ADULT;
 /// a crawler or proxy refuses it to keep its exit addresses private. Only
 /// [`url_category_mask`] and the `is_ip_trace_*` functions report it; every
 /// older lookup, [`website_category_mask`] included, ignores it, so adding the
-/// category changed none of their answers. Bits 64 and 128 are reserved.
-pub const CAT_IP_TRACE: u64 = 256;
+/// category changed none of their answers. Bits 64, 128 and 256 are reserved.
+pub const CAT_IP_TRACE: u64 = 512;
 
 /// Hosts that exist to report the caller's IP address or geolocate an IP. A
 /// host matches when it equals an entry or is a subdomain of one. Built into
