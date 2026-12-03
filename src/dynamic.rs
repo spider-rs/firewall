@@ -242,7 +242,9 @@ pub fn dynamic_contains(host: &str) -> bool {
             break;
         }
         if let Some(e) = snap.map.get(h) {
-            if e.expires > now {
+            // An entry that is only CAT_IP_TRACE is not "bad" in the legacy
+            // sense, matching the static map.
+            if e.expires > now && e.cats & !crate::CAT_IP_TRACE != 0 {
                 return true;
             }
         }
