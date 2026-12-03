@@ -81,9 +81,33 @@ fn bench_dns_filter_shapes(c: &mut Criterion) {
     }
 }
 
+fn bench_url_category_mask(c: &mut Criterion) {
+    // A browser subresource check before 2.43: three walks (bad, ads,
+    // tracking) on the host. After: one walk plus the IP trace path compare.
+    for url in [
+        "https://www.example.com/assets/app.js?v=1",
+        "https://a.b.c.d.goodwebsite.com/x/y/z",
+        "https://doubleclick.net/pixel",
+        "https://cloudflare.com/cdn-cgi/trace",
+        "https://api.ipify.org/?format=json",
+    ] {
+        let host = get_host_from_url(&url["https://".len()..]).unwrap_or("");
+        c.bench_function(&format!("three walks ({url})"), |b| {
+            b.iter(|| {
+                let h = black_box(host);
+                is_bad_website_url(h) || is_ad_website_url(h) || is_tracking_website_url(h)
+            })
+        });
+        c.bench_function(&format!("url_category_mask ({url})"), |b| {
+            b.iter(|| url_category_mask(black_box(url)))
+        });
+    }
+}
+
 criterion_group!(
     benches_dns,
-    bench_dns_filter_shapes
+    bench_dns_filter_shapes,
+    bench_url_category_mask
 );
 #[cfg(not(feature = "dynamic"))]
 criterion_group!(

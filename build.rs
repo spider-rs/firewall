@@ -419,6 +419,12 @@ const CAT_TRACKING: u64 = 4;
 const CAT_GAMBLING: u64 = 8;
 const CAT_ADULT: u64 = 16;
 const CAT_LISTED: u64 = 32;
+// 64 and 128 are reserved.
+const CAT_IP_TRACE: u64 = 256;
+
+/// IP address lookup and geolocation hosts. Same file lib.rs exports as
+/// `IP_TRACE_HOSTS`.
+const IP_TRACE_HOSTS: &[&str] = include!("src/ip_trace_hosts.in");
 
 // local domains to include past ignore. These are valid domains.
 static WHITE_LIST_AD_DOMAINS: &[&str] = &[
@@ -910,6 +916,8 @@ fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 }
 
 fn main() -> BuildResult<()> {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/ip_trace_hosts.in");
     println!("cargo:rerun-if-env-changed=SPIDER_FIREWALL_OFFLINE");
     println!("cargo:rerun-if-env-changed=SPIDER_FIREWALL_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=SPIDER_FIREWALL_FETCH_RETRIES");
@@ -1686,6 +1694,14 @@ fn main() -> BuildResult<()> {
         {
             *unified.entry(domain).or_insert(0) |= CAT_GAMBLING;
         }
+    }
+
+    // IP lookup hosts are always built in, whatever the features, and skip the
+    // whitelist on purpose: ipinfo.io and ipgeolocation.io are whitelisted out
+    // of ads and tracking, which must not unlist them here. The legacy lookups
+    // in lib.rs ignore this bit, so adding it changes none of their answers.
+    for &domain in IP_TRACE_HOSTS {
+        *unified.entry(domain.to_string()).or_insert(0) |= CAT_IP_TRACE;
     }
 
     // ----------------------------
