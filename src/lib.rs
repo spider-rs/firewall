@@ -110,6 +110,20 @@ pub const CAT_LISTED: u64 = 32;
 /// The bits a hard refusal reads: threat feeds plus adult and shock content.
 /// 2.38 and 2.39 refused [`CAT_BAD`] alone, which let adult sites through.
 pub const CAT_REFUSED: u64 = CAT_BAD | CAT_ADULT;
+/// IP address lookup and IP trace endpoints: hosts in [`IP_TRACE_HOSTS`] and
+/// the paths [`is_ip_trace_path`] knows (`/cdn-cgi/trace` on any host,
+/// httpbin's echo routes). Fetching one shows the fetcher's own egress IP, so
+/// a crawler or proxy refuses it to keep its exit addresses private. Only
+/// [`url_category_mask`] and the `is_ip_trace_*` functions report it; every
+/// older lookup, [`website_category_mask`] included, ignores it, so adding the
+/// category changed none of their answers. Bits 64 and 128 are reserved.
+pub const CAT_IP_TRACE: u64 = 256;
+
+/// Hosts that exist to report the caller's IP address or geolocate an IP. A
+/// host matches when it equals an entry or is a subdomain of one. Built into
+/// the FST under [`CAT_IP_TRACE`] whatever the features, and never filtered by
+/// the ads and tracking whitelist.
+pub static IP_TRACE_HOSTS: &[&str] = include!("ip_trace_hosts.in");
 
 /// Overlay OR-term for a category lookup. Expands to a literal `false` when the
 /// `dynamic` feature is off, so the static read path is byte-identical to before.
@@ -233,8 +247,16 @@ fn map_category_mask<D: AsRef<[u8]>>(map: &fst::Map<D>, host: &str) -> u64 {
 /// [`is_bad_website_url`] does. A caller that needs several categories per
 /// host, such as a DNS filter, pays for one walk instead of one per category.
 /// The `networking` custom set has no bit and is not reported.
+/// [`CAT_IP_TRACE`] is not reported here; read [`url_category_mask`] for it.
 #[inline]
 pub fn website_category_mask(host: &str) -> u64 {
+    full_host_mask(host) & !CAT_IP_TRACE
+}
+
+/// Every bit the static map, the custom sets and the overlay hold for `host`,
+/// [`CAT_IP_TRACE`] included. One walk.
+#[inline]
+fn full_host_mask(host: &str) -> u64 {
     let mut mask = map_category_mask(firewall_map(), host);
     if is_website_in_custom_set(host, &firewall::GLOBAL_BAD_WEBSITES) {
         mask |= CAT_BAD;
@@ -297,6 +319,224 @@ pub fn get_host_from_url(url: &str) -> Option<&str> {
     } else {
         Some(&url)
     }
+}
+
+/// Longest DNS name. A longer host is not real and matches nothing.
+const MAX_HOST_LEN: usize = 253;
+/// How much of a path the IP trace rules read. Every rule is shorter, and
+/// `/anything/` is a prefix rule, so the rest of a long path never matters.
+const PATH_PREFIX_LEN: usize = 32;
+
+/// Hosts whose echo routes ([`HTTPBIN_ECHO_PATHS`]) return the caller's IP.
+/// The rest of each site stays open.
+const HTTPBIN_HOSTS: &[&str] = &[
+    "httpbin.org",
+    "www.httpbin.org",
+    "httpbingo.org",
+    "www.httpbingo.org",
+];
+/// httpbin routes whose answer carries the caller's IP (`origin`).
+const HTTPBIN_ECHO_PATHS: &[&[u8]] = &[
+    b"/ip", b"/get", b"/anything", b"/post", b"/put", b"/patch", b"/delete",
+];
+
+/// Split a URL, or a bare host, into its lowercased-on-demand host and its
+/// path. No allocation: the caller lowercases into its own buffer.
+#[inline]
+fn split_url(url: &str) -> (&str, &str) {
+    let rest = match url.find("://") {
+        Some(i) if i <= 16 => &url[i + 3..],
+        _ => url.strip_prefix("//").unwrap_or(url),
+    };
+    let end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or(stripped)
+    } else {
+        match authority.rfind(':') {
+            Some(colon) if authority[colon + 1..].bytes().all(|b| b.is_ascii_digit()) => {
+                &authority[..colon]
+            }
+            _ => authority,
+        }
+    };
+    (host, path)
+}
+
+/// Run `f` on `host` lowercased, with one trailing dot dropped, or return
+/// `none` for an empty or overlong host. A host that is already lowercase, the
+/// common case (`url::Url` and every browser hand over lowercase hosts), is
+/// borrowed as is: no copy and no buffer touched. Only an uppercase host is
+/// copied into a stack buffer. Never allocates.
+#[inline(always)]
+fn with_lower_host<R>(host: &str, none: R, f: impl FnOnce(&str) -> R) -> R {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let len = host.len();
+    if len == 0 || len > MAX_HOST_LEN {
+        return none;
+    }
+    if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(host);
+    }
+    lower_slow(host, none, f)
+}
+
+/// The uppercase branch of [`with_lower_host`], kept out of line so the hot
+/// path carries no 253-byte buffer.
+#[cold]
+#[inline(never)]
+fn lower_slow<R>(host: &str, none: R, f: impl FnOnce(&str) -> R) -> R {
+    let mut buf = [0u8; MAX_HOST_LEN];
+    let dst = match buf.get_mut(..host.len()) {
+        Some(d) => d,
+        None => return none,
+    };
+    dst.copy_from_slice(host.as_bytes());
+    dst.make_ascii_lowercase();
+    // ASCII lowercasing keeps UTF-8 valid.
+    match std::str::from_utf8(dst) {
+        Ok(h) => f(h),
+        Err(_) => none,
+    }
+}
+
+/// Length of `/cdn-cgi/trace`. Canonicalizing only ever shortens a path, so a
+/// raw path shorter than this cannot match the any-host rule.
+const CDN_CGI_TRACE_LEN: usize = 14;
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The first [`PATH_PREFIX_LEN`] bytes of `path` in a canonical form, into
+/// `buf`: cut at `?` or `#`, `%XX` decoded, ASCII lowercased, repeated slashes
+/// and `.` segments dropped, one trailing slash removed. Returns the length
+/// written and whether the path was longer than the buffer.
+#[inline]
+fn canonical_path_prefix(path: &str, buf: &mut [u8; PATH_PREFIX_LEN]) -> (usize, bool) {
+    let bytes = path.as_bytes();
+    let mut n = 0;
+    let mut i = 0;
+    let mut truncated = false;
+    while i < bytes.len() {
+        let mut b = bytes[i];
+        i += 1;
+        if b == b'?' || b == b'#' {
+            break;
+        }
+        if b == b'%' {
+            if let (Some(&h), Some(&l)) = (bytes.get(i), bytes.get(i + 1)) {
+                if let (Some(h), Some(l)) = (hex_val(h), hex_val(l)) {
+                    b = h << 4 | l;
+                    i += 2;
+                }
+            }
+        }
+        let b = b.to_ascii_lowercase();
+        if b == b'/' {
+            // Drop a repeated slash, and a `.` segment before this slash.
+            if n > 0 && buf[n - 1] == b'/' {
+                continue;
+            }
+            if n >= 2 && buf[n - 1] == b'.' && buf[n - 2] == b'/' {
+                n -= 1;
+                continue;
+            }
+        }
+        if n == PATH_PREFIX_LEN {
+            truncated = true;
+            break;
+        }
+        buf[n] = b;
+        n += 1;
+    }
+    if !truncated {
+        // A trailing `/.` segment, then one trailing slash.
+        if n >= 2 && buf[n - 1] == b'.' && buf[n - 2] == b'/' {
+            n -= 1;
+        }
+        if n > 1 && buf[n - 1] == b'/' {
+            n -= 1;
+        }
+    }
+    (n, truncated)
+}
+
+/// True when `path` on `host` is an IP trace endpoint: `/cdn-cgi/trace` on any
+/// host (Cloudflare serves it on every zone it fronts), or an httpbin echo
+/// route on httpbin.org or httpbingo.org. Exact paths only:
+/// `/cdn-cgi/challenge-platform` and httpbin's `/headers` and `/html` stay
+/// open. Case, `%XX` escapes, repeated slashes, `.` segments, a trailing
+/// slash, the query and the fragment do not change the answer. `host` may
+/// carry uppercase or a trailing dot. No allocation.
+pub fn is_ip_trace_path(host: &str, path: &str) -> bool {
+    with_lower_host(host, false, |h| ip_trace_path_lower(h, path))
+}
+
+/// [`is_ip_trace_path`] on a host already lowercased. Cost is bounded: a host
+/// compare against four names, then at most [`PATH_PREFIX_LEN`] path bytes,
+/// and nothing at all for an ordinary host whose path is shorter than
+/// `/cdn-cgi/trace`.
+#[inline]
+fn ip_trace_path_lower(host: &str, path: &str) -> bool {
+    let httpbin = HTTPBIN_HOSTS.contains(&host);
+    if !httpbin {
+        // Only the any-host rule can match. The raw path up to `?` or `#`
+        // is at least as long as its canonical form.
+        let raw_len = path.find(|c| c == '?' || c == '#').unwrap_or(path.len());
+        if raw_len < CDN_CGI_TRACE_LEN {
+            return false;
+        }
+    }
+    let mut buf = [0u8; PATH_PREFIX_LEN];
+    let (n, truncated) = canonical_path_prefix(path, &mut buf);
+    let p = &buf[..n];
+    if !truncated && p == b"/cdn-cgi/trace" {
+        return true;
+    }
+    httpbin && (p.starts_with(b"/anything/") || (!truncated && HTTPBIN_ECHO_PATHS.contains(&p)))
+}
+
+/// Every category bit for a URL, from one walk of the host plus one short
+/// compare of the path: [`website_category_mask`] for the host, with
+/// [`CAT_IP_TRACE`] added when the host is in [`IP_TRACE_HOSTS`] or the path
+/// is one [`is_ip_trace_path`] knows. Accepts a full URL (any scheme, with
+/// userinfo and port) or a bare host. The host is lowercased once, and only
+/// when it carries uppercase. No allocation, no static state beyond the FST.
+pub fn url_category_mask(url: &str) -> u64 {
+    let (host, path) = split_url(url);
+    with_lower_host(host, 0, |h| {
+        let mask = full_host_mask(h);
+        if mask & CAT_IP_TRACE == 0 && !path.is_empty() && ip_trace_path_lower(h, path) {
+            mask | CAT_IP_TRACE
+        } else {
+            mask
+        }
+    })
+}
+
+/// True when `host`, or a parent of it, is in [`IP_TRACE_HOSTS`]. Accepts
+/// uppercase and a trailing dot. One walk that stops at the first hit.
+pub fn is_ip_trace_host(host: &str) -> bool {
+    with_lower_host(host, false, |h| map_has_category(firewall_map(), h, CAT_IP_TRACE))
+}
+
+/// True when the URL is an IP trace endpoint by host or by path. Same answer
+/// as `url_category_mask(url) & CAT_IP_TRACE != 0`.
+pub fn is_ip_trace_url(url: &str) -> bool {
+    url_category_mask(url) & CAT_IP_TRACE != 0
 }
 
 /// Hard refusal for a crawler: threat feeds plus adult and shock content
@@ -375,7 +615,8 @@ fn fst_contains_any(host: &str) -> bool {
         if is_explicit_icann_suffix(h) {
             break;
         }
-        if map.contains_key(h) {
+        // An entry that is only CAT_IP_TRACE is not "bad" in the legacy sense.
+        if matches!(map.get(h), Some(v) if v & !CAT_IP_TRACE != 0) {
             return true;
         }
         match h.find('.') {
@@ -811,9 +1052,10 @@ mod tests {
         // Children of `com.cn` were pruned while `com.cn` itself was listed.
         // With the suffix entry dropped before the prune they are kept.
         for host in [
-            "cn-oyi-okx.com.cn",      // phishing feed
-            "download-sougou.com.cn", // urlhaus malware feed
-            "b86-telegram.com.cn",    // phishing feed
+            // download-sougou.com.cn aged out of the small-tier feeds by
+            // 2026-12-03 and is no longer a fixture.
+            "cn-oyi-okx.com.cn",   // phishing feed
+            "b86-telegram.com.cn", // phishing feed
         ] {
             assert!(is_bad_website_url(host), "{host} must stay blocked");
             let sub = format!("login.{host}");
@@ -867,6 +1109,137 @@ mod tests {
         }
         let long = format!("{}.com.cn", "a".repeat(300));
         assert!(!is_explicit_icann_suffix(&long));
+    }
+
+    #[test]
+    fn test_ip_trace_hosts_are_lowercase_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for h in IP_TRACE_HOSTS {
+            assert_eq!(*h, h.to_ascii_lowercase(), "{h} must be lowercase");
+            assert!(seen.insert(*h), "{h} is listed twice");
+        }
+    }
+
+    #[test]
+    fn test_every_ip_trace_host_and_subdomain_matches() {
+        for h in IP_TRACE_HOSTS {
+            assert!(is_ip_trace_host(h), "{h}");
+            assert!(is_ip_trace_url(h), "{h} bare");
+            assert!(is_ip_trace_url(&format!("https://{h}/")), "{h} url");
+            assert!(is_ip_trace_url(&format!("http://api.{h}:8080/json?x=1")), "api.{h}");
+            assert!(url_category_mask(h) & CAT_IP_TRACE != 0, "{h} mask");
+        }
+        assert!(is_ip_trace_url("https://API64.IPIFY.ORG./?format=json"));
+        assert!(is_ip_trace_url("https://user:pw@ipinfo.io:443/json"));
+        assert!(is_ip_trace_host("Api.IpIfy.Org"));
+    }
+
+    #[test]
+    fn test_cdn_cgi_trace_on_any_host() {
+        for url in [
+            "https://cloudflare.com/cdn-cgi/trace",
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            "https://one.one.one.one/cdn-cgi/trace",
+            "http://1.1.1.1/cdn-cgi/trace",
+            "https://[2606:4700:4700::1111]/cdn-cgi/trace",
+            "https://example.com/cdn-cgi/trace/",
+            "https://example.com/cdn-cgi/trace?x=1#y",
+            "https://example.com/CDN-CGI/Trace",
+            "https://example.com//cdn-cgi//trace",
+            "https://example.com/./cdn-cgi/./trace",
+            "https://example.com/cdn-cgi/%74race",
+            "https://example.com/cdn-cgi%2Ftrace",
+            "example.com/cdn-cgi/trace",
+        ] {
+            assert!(is_ip_trace_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn test_httpbin_echo_routes_only() {
+        for url in [
+            "https://httpbin.org/ip",
+            "https://httpbin.org/get?a=1",
+            "https://httpbin.org/anything",
+            "https://httpbin.org/anything/a/b/c/d/e/f/g/h/i/j/k/l/m/n",
+            "https://www.httpbin.org/post",
+            "https://httpbingo.org/put",
+            "https://httpbingo.org/patch",
+            "https://HTTPBIN.ORG/DELETE/",
+        ] {
+            assert!(is_ip_trace_url(url), "{url}");
+        }
+        for url in [
+            "https://httpbin.org/",
+            "https://httpbin.org/html",
+            "https://httpbin.org/headers",
+            "https://httpbin.org/status/200",
+            "https://httpbin.org/ipx",
+            "https://httpbin.org/getter",
+            "https://httpbin.org/anythingelse",
+            "https://example.com/ip",
+            "https://example.com/get",
+            "https://eu.httpbin.org/ip",
+        ] {
+            assert!(!is_ip_trace_url(url), "{url} must stay open");
+        }
+    }
+
+    #[test]
+    fn test_ip_trace_no_false_positives() {
+        for url in [
+            "https://cloudflare.com/",
+            "https://www.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/jsch/v1",
+            "https://example.com/cdn-cgi/l/email-protection",
+            "https://example.com/cdn-cgi/tracer",
+            "https://example.com/cdn-cgi/trace/x",
+            "https://example.com/a/cdn-cgi/trace",
+            "https://example.com/?u=/cdn-cgi/trace",
+            "https://example.com/#/cdn-cgi/trace",
+            "https://amazonaws.com/",
+            "https://s3.amazonaws.com/x",
+            "https://google.com/search?q=what+is+my+ip",
+            "https://maxmind.com/",
+            "https://api.country.is/",
+            "https://country.is/",
+            "https://ipinfo.io.evil.com/",
+            "https://notipinfo.io/",
+            "https://github.com/ipinfo/cli",
+            "",
+            "https://",
+        ] {
+            assert!(!is_ip_trace_url(url), "{url} must not be ip trace");
+        }
+        assert!(!is_ip_trace_host("amazonaws.com"));
+        assert!(!is_ip_trace_host(""));
+    }
+
+    #[test]
+    fn test_ip_trace_bit_leaves_legacy_answers_alone() {
+        // ipinfo.io and ipgeolocation.io are whitelisted out of ads and
+        // tracking; the IP trace bit must not bring them back.
+        for h in IP_TRACE_HOSTS {
+            assert_eq!(website_category_mask(h) & CAT_IP_TRACE, 0, "{h}");
+        }
+        for h in ["ipinfo.io", "ipgeolocation.io"] {
+            assert!(!is_url_bad(h), "{h}");
+            assert_eq!(website_category_mask(h), 0, "{h}");
+            assert_eq!(url_category_mask(h), CAT_IP_TRACE, "{h}");
+        }
+        // Legacy bits of the full mask equal website_category_mask.
+        for h in ["doubleclick.net", "wingwahlau.com", "pornhub.com", "github.com", "ip-api.com"] {
+            assert_eq!(url_category_mask(h) & !CAT_IP_TRACE, website_category_mask(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn test_split_url() {
+        assert_eq!(split_url("https://a.com/x?y"), ("a.com", "/x?y"));
+        assert_eq!(split_url("a.com"), ("a.com", ""));
+        assert_eq!(split_url("http://u:p@a.com:81"), ("a.com", ""));
+        assert_eq!(split_url("http://[::1]:80/p"), ("::1", "/p"));
+        assert_eq!(split_url("//a.com/p"), ("a.com", "/p"));
+        assert_eq!(split_url("https://a.com?q"), ("a.com", "?q"));
     }
 
     #[test]

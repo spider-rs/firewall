@@ -110,6 +110,29 @@ fn main() {
 }
 ```
 
+### IP trace URLs
+
+A crawler or proxy that fetches `https://cloudflare.com/cdn-cgi/trace` or `api.ipify.org` for a
+user hands that user its own exit IP. `CAT_IP_TRACE` marks those URLs. It covers the hosts in
+`IP_TRACE_HOSTS` and their subdomains, `/cdn-cgi/trace` on any host, and httpbin's echo routes
+(`/ip`, `/get`, `/anything`, `/post`, `/put`, `/patch`, `/delete`) on httpbin.org and httpbingo.org.
+Other paths stay open, so `/cdn-cgi/challenge-platform` and httpbin's `/headers` still load.
+
+`url_category_mask` takes a full URL and returns every category bit in one host walk, with the
+path check added at no extra walk. `website_category_mask` and the older per-category functions
+never report the IP trace bit, so their answers did not change.
+
+```rust
+use spider_firewall::{url_category_mask, is_ip_trace_url, CAT_ADS, CAT_IP_TRACE};
+
+fn main() {
+    assert!(is_ip_trace_url("https://example.com/cdn-cgi/trace"));
+    let mask = url_category_mask("https://api.ipify.org/?format=json");
+    let refuse = mask & (CAT_IP_TRACE | CAT_ADS) != 0;
+    println!("Refuse: {}", refuse);
+}
+```
+
 ### IP blocking
 
 Enable the opt-in `ip` feature to also block known-bad IPv4 network ranges. The ranges are
