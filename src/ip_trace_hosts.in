@@ -4,9 +4,11 @@
 // entry or is a subdomain of one. Broad multi-purpose hosts (amazonaws.com,
 // cloudflare.com, httpbin.org, google.com, maxmind.com) are never listed;
 // their echo endpoints are path rules in `is_ip_trace_path`. country.is is
-// left out on purpose: monitoring uses api.country.is to read an exit country.
+// left out for now on purpose; a test pins that until it is added.
 // Lowercase, one per line, no duplicates (a test checks).
 &[
+    "brdtest.com",
+    "tnedi.me",
     "ipinfo.info",
     "ipinfo.io",
     "iplocation.net",

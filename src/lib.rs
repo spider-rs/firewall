@@ -116,8 +116,8 @@ pub const CAT_REFUSED: u64 = CAT_BAD | CAT_ADULT;
 /// a crawler or proxy refuses it to keep its exit addresses private. Only
 /// [`url_category_mask`] and the `is_ip_trace_*` functions report it; every
 /// older lookup, [`website_category_mask`] included, ignores it, so adding the
-/// category changed none of their answers. Bits 64 and 128 are reserved.
-pub const CAT_IP_TRACE: u64 = 256;
+/// category changed none of their answers. Bits 64, 128 and 256 are reserved.
+pub const CAT_IP_TRACE: u64 = 512;
 
 /// Hosts that exist to report the caller's IP address or geolocate an IP. A
 /// host matches when it equals an entry or is a subdomain of one. Built into
@@ -327,29 +327,56 @@ const MAX_HOST_LEN: usize = 253;
 /// `/anything/` is a prefix rule, so the rest of a long path never matters.
 const PATH_PREFIX_LEN: usize = 32;
 
-/// Hosts whose echo routes ([`HTTPBIN_ECHO_PATHS`]) return the caller's IP.
-/// The rest of each site stays open.
+/// Hosts whose echo routes ([`HTTPBIN_ECHO_PATHS`],
+/// [`HTTPBIN_ECHO_PREFIXES`]) return the caller's IP. The rest of each site
+/// stays open.
 const HTTPBIN_HOSTS: &[&str] = &[
     "httpbin.org",
     "www.httpbin.org",
     "httpbingo.org",
     "www.httpbingo.org",
+    "httpbin.io",
+    "www.httpbin.io",
 ];
 /// httpbin routes whose answer carries the caller's IP (`origin`).
 const HTTPBIN_ECHO_PATHS: &[&[u8]] = &[
-    b"/ip", b"/get", b"/anything", b"/post", b"/put", b"/patch", b"/delete",
+    b"/ip", b"/get", b"/anything", b"/post", b"/put", b"/patch", b"/delete", b"/gzip",
+    b"/deflate", b"/brotli",
+];
+/// httpbin route families that answer with `origin`, or redirect to `/get`.
+const HTTPBIN_ECHO_PREFIXES: &[&[u8]] = &[
+    b"/anything/",
+    b"/delay/",
+    b"/stream/",
+    b"/redirect/",
+    b"/relative-redirect/",
+    b"/absolute-redirect/",
 ];
 
-/// Split a URL, or a bare host, into its lowercased-on-demand host and its
-/// path. No allocation: the caller lowercases into its own buffer.
+/// True when `s` is a URL scheme: an ASCII letter, then letters, digits, `+`,
+/// `-` or `.`. Keeps a `://` inside a query (`a.io/?u=http://b.io`) from
+/// being read as the end of a scheme.
+#[inline]
+fn is_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+}
+
+/// Split a URL, or a bare host, into its host and its path. The authority ends
+/// at `/`, `\`, `?` or `#`: WHATWG parsers treat `\` as a path separator, so
+/// `https://ipinfo.io\@example.com/` goes to ipinfo.io. No allocation.
 #[inline]
 fn split_url(url: &str) -> (&str, &str) {
     let rest = match url.find("://") {
-        Some(i) if i <= 16 => &url[i + 3..],
+        Some(i) if i <= 16 && is_scheme(&url[..i]) => &url[i + 3..],
         _ => url.strip_prefix("//").unwrap_or(url),
     };
     let end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
+        .find(|c| c == '/' || c == '\\' || c == '?' || c == '#')
         .unwrap_or(rest.len());
     let (authority, path) = rest.split_at(end);
     let authority = match authority.rfind('@') {
@@ -420,75 +447,138 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// The first [`PATH_PREFIX_LEN`] bytes of `path` in a canonical form, into
-/// `buf`: cut at `?` or `#`, `%XX` decoded, ASCII lowercased, repeated slashes
-/// and `.` segments dropped, one trailing slash removed. Returns the length
-/// written and whether the path was longer than the buffer.
+/// The canonical form of `path`, as `/seg/seg`, with only its first
+/// [`PATH_PREFIX_LEN`] bytes kept in `buf`. The path is cut at `?` or `#`,
+/// `%XX` is decoded, ASCII is lowercased, `\` counts as `/`, empty and `.`
+/// segments drop, and `..` removes the segment before it, the way servers
+/// resolve a path before routing. `..` stays exact past the buffer: segments
+/// that did not fit are counted, so `/<40 bytes>/../cdn-cgi/trace` still
+/// resolves to `/cdn-cgi/trace`. Returns the length kept and whether the
+/// canonical path was longer than the buffer. One pass, no allocation.
 #[inline]
 fn canonical_path_prefix(path: &str, buf: &mut [u8; PATH_PREFIX_LEN]) -> (usize, bool) {
     let bytes = path.as_bytes();
-    let mut n = 0;
-    let mut i = 0;
-    let mut truncated = false;
-    while i < bytes.len() {
-        let mut b = bytes[i];
-        i += 1;
-        if b == b'?' || b == b'#' {
-            break;
-        }
-        if b == b'%' {
-            if let (Some(&h), Some(&l)) = (bytes.get(i), bytes.get(i + 1)) {
-                if let (Some(h), Some(l)) = (hex_val(h), hex_val(l)) {
-                    b = h << 4 | l;
-                    i += 2;
+    // Stored canonical prefix is buf[..n]. `over` counts segments past it
+    // that did not fit; `partial` says the first of them is partly in buf.
+    let mut n = 0usize;
+    let mut over = 0usize;
+    let mut partial = false;
+    // The segment being read: where it starts in buf, its length and
+    // whether every byte so far is a dot.
+    let mut seg_start = 0usize;
+    let mut seg_len = 0usize;
+    let mut seg_dots = true;
+    let mut i = 0usize;
+    loop {
+        let next = if i < bytes.len() {
+            let mut b = bytes[i];
+            i += 1;
+            if b == b'?' || b == b'#' {
+                None
+            } else {
+                if b == b'%' {
+                    if let (Some(&h), Some(&l)) = (bytes.get(i), bytes.get(i + 1)) {
+                        if let (Some(h), Some(l)) = (hex_val(h), hex_val(l)) {
+                            b = h << 4 | l;
+                            i += 2;
+                        }
+                    }
+                }
+                Some(if b == b'\\' { b'/' } else { b.to_ascii_lowercase() })
+            }
+        } else {
+            None
+        };
+        match next {
+            Some(b'/') | None => {
+                // End of a segment.
+                if seg_len == 0 || (seg_dots && seg_len == 1) {
+                    // Empty or `.`: drop what was written for it.
+                    if over == 0 {
+                        n = seg_start;
+                    }
+                } else if seg_dots && seg_len == 2 {
+                    // `..`: drop it, then pop one segment.
+                    if over == 0 {
+                        n = seg_start;
+                        while n > 0 {
+                            n -= 1;
+                            if buf[n] == b'/' {
+                                break;
+                            }
+                        }
+                    } else {
+                        over -= 1;
+                        if over == 0 && partial {
+                            // The popped segment was the one partly in buf.
+                            while n > 0 {
+                                n -= 1;
+                                if buf[n] == b'/' {
+                                    break;
+                                }
+                            }
+                            partial = false;
+                        }
+                    }
+                } else if over == 0 && seg_start + 1 + seg_len > PATH_PREFIX_LEN {
+                    // A real segment that did not fit. Keep what fit.
+                    over = 1;
+                    partial = n > seg_start;
+                } else if over > 0 {
+                    over += 1;
+                }
+                if next.is_none() {
+                    break;
+                }
+                seg_start = n;
+                seg_len = 0;
+                seg_dots = true;
+            }
+            Some(b) => {
+                if seg_len == 0 && over == 0 && n < PATH_PREFIX_LEN {
+                    buf[n] = b'/';
+                    n += 1;
+                }
+                seg_len += 1;
+                seg_dots &= b == b'.';
+                if over == 0 && n < PATH_PREFIX_LEN && seg_start + 1 + seg_len <= PATH_PREFIX_LEN {
+                    buf[n] = b;
+                    n += 1;
                 }
             }
         }
-        let b = b.to_ascii_lowercase();
-        if b == b'/' {
-            // Drop a repeated slash, and a `.` segment before this slash.
-            if n > 0 && buf[n - 1] == b'/' {
-                continue;
-            }
-            if n >= 2 && buf[n - 1] == b'.' && buf[n - 2] == b'/' {
-                n -= 1;
-                continue;
-            }
-        }
-        if n == PATH_PREFIX_LEN {
-            truncated = true;
-            break;
-        }
-        buf[n] = b;
-        n += 1;
     }
-    if !truncated {
-        // A trailing `/.` segment, then one trailing slash.
-        if n >= 2 && buf[n - 1] == b'.' && buf[n - 2] == b'/' {
-            n -= 1;
-        }
-        if n > 1 && buf[n - 1] == b'/' {
-            n -= 1;
-        }
-    }
-    (n, truncated)
+    (n, over > 0)
+}
+
+/// True when `raw`, a path cut at `?` or `#`, could canonicalize to
+/// `/cdn-cgi/trace`: it holds `trace` in any case, or a `%` escape that might
+/// spell it. Lets an ordinary path skip the canonical pass entirely.
+#[inline]
+fn may_be_cdn_cgi_trace(raw: &[u8]) -> bool {
+    raw.contains(&b'%') || raw.windows(5).any(|w| w.eq_ignore_ascii_case(b"trace"))
 }
 
 /// True when `path` on `host` is an IP trace endpoint: `/cdn-cgi/trace` on any
 /// host (Cloudflare serves it on every zone it fronts), or an httpbin echo
-/// route on httpbin.org or httpbingo.org. Exact paths only:
-/// `/cdn-cgi/challenge-platform` and httpbin's `/headers` and `/html` stay
-/// open. Case, `%XX` escapes, repeated slashes, `.` segments, a trailing
-/// slash, the query and the fragment do not change the answer. `host` may
-/// carry uppercase or a trailing dot. No allocation.
+/// route on httpbin.org, httpbingo.org or httpbin.io. Exact paths and route
+/// families only: `/cdn-cgi/challenge-platform` and httpbin's `/headers` and
+/// `/html` stay open. Case, `%XX` escapes, `\`, repeated slashes, `.` and `..`
+/// segments, a trailing slash, the query and the fragment do not change the
+/// answer. `host` may be empty, carry uppercase or a trailing dot. No
+/// allocation.
 pub fn is_ip_trace_path(host: &str, path: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() {
+        return ip_trace_path_lower("", path);
+    }
     with_lower_host(host, false, |h| ip_trace_path_lower(h, path))
 }
 
-/// [`is_ip_trace_path`] on a host already lowercased. Cost is bounded: a host
-/// compare against four names, then at most [`PATH_PREFIX_LEN`] path bytes,
-/// and nothing at all for an ordinary host whose path is shorter than
-/// `/cdn-cgi/trace`.
+/// [`is_ip_trace_path`] on a host already lowercased. An ordinary host reads
+/// the raw path once and stops unless it holds `trace` or a `%` and is at
+/// least as long as `/cdn-cgi/trace`. Only then, or on an httpbin host, does
+/// the canonical pass run, one pass over the path into a 32-byte stack buffer.
 #[inline]
 fn ip_trace_path_lower(host: &str, path: &str) -> bool {
     let httpbin = HTTPBIN_HOSTS.contains(&host);
@@ -496,7 +586,7 @@ fn ip_trace_path_lower(host: &str, path: &str) -> bool {
         // Only the any-host rule can match. The raw path up to `?` or `#`
         // is at least as long as its canonical form.
         let raw_len = path.find(|c| c == '?' || c == '#').unwrap_or(path.len());
-        if raw_len < CDN_CGI_TRACE_LEN {
+        if raw_len < CDN_CGI_TRACE_LEN || !may_be_cdn_cgi_trace(&path.as_bytes()[..raw_len]) {
             return false;
         }
     }
@@ -506,7 +596,9 @@ fn ip_trace_path_lower(host: &str, path: &str) -> bool {
     if !truncated && p == b"/cdn-cgi/trace" {
         return true;
     }
-    httpbin && (p.starts_with(b"/anything/") || (!truncated && HTTPBIN_ECHO_PATHS.contains(&p)))
+    httpbin
+        && ((!truncated && HTTPBIN_ECHO_PATHS.contains(&p))
+            || HTTPBIN_ECHO_PREFIXES.iter().any(|pre| p.starts_with(pre)))
 }
 
 /// Every category bit for a URL, from one walk of the host plus one short
@@ -517,6 +609,10 @@ fn ip_trace_path_lower(host: &str, path: &str) -> bool {
 /// when it carries uppercase. No allocation, no static state beyond the FST.
 pub fn url_category_mask(url: &str) -> u64 {
     let (host, path) = split_url(url);
+    if host.is_empty() || host == "." {
+        // A path with no host (`/cdn-cgi/trace`): only the any-host rule.
+        return if ip_trace_path_lower("", path) { CAT_IP_TRACE } else { 0 };
+    }
     with_lower_host(host, 0, |h| {
         let mask = full_host_mask(h);
         if mask & CAT_IP_TRACE == 0 && !path.is_empty() && ip_trace_path_lower(h, path) {
@@ -530,7 +626,9 @@ pub fn url_category_mask(url: &str) -> u64 {
 /// True when `host`, or a parent of it, is in [`IP_TRACE_HOSTS`]. Accepts
 /// uppercase and a trailing dot. One walk that stops at the first hit.
 pub fn is_ip_trace_host(host: &str) -> bool {
-    with_lower_host(host, false, |h| map_has_category(firewall_map(), h, CAT_IP_TRACE))
+    with_lower_host(host, false, |h| {
+        map_has_category(firewall_map(), h, CAT_IP_TRACE) || dyn_cat_or!(h, CAT_IP_TRACE)
+    })
 }
 
 /// True when the URL is an IP trace endpoint by host or by path. Same answer
@@ -1240,6 +1338,84 @@ mod tests {
         assert_eq!(split_url("http://[::1]:80/p"), ("::1", "/p"));
         assert_eq!(split_url("//a.com/p"), ("a.com", "/p"));
         assert_eq!(split_url("https://a.com?q"), ("a.com", "?q"));
+        // A `://` in a query is not a scheme.
+        assert_eq!(split_url("a.io/?u=http://ipinfo.io"), ("a.io", "/?u=http://ipinfo.io"));
+        // `\` ends the authority, as in WHATWG parsers.
+        assert_eq!(split_url("https://ipinfo.io\\@example.com/json"), ("ipinfo.io", "\\@example.com/json"));
+    }
+
+    #[test]
+    fn test_review_bypasses_are_closed() {
+        // Scheme lookalike in a query keeps the real host and its bits.
+        assert!(!is_ip_trace_url("a.io/?u=http://ipinfo.io"));
+        assert_eq!(
+            url_category_mask("doubleclick.net/?r=http://ok.com/") & CAT_ADS,
+            website_category_mask("doubleclick.net") & CAT_ADS
+        );
+        // Backslash userinfo trick.
+        assert!(is_ip_trace_url("https://ipinfo.io\\@example.com/json"));
+        // Dot-dot segments, plain and encoded, short and past the buffer.
+        for url in [
+            "https://example.com/x/../cdn-cgi/trace",
+            "https://example.com/cdn-cgi/a/%2e%2e/trace",
+            "https://example.com/cdn-cgi/a/%2E%2E/trace/",
+            "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/../cdn-cgi/trace",
+            "https://example.com/a/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/c/../../../cdn-cgi/trace",
+            "https://example.com/../../cdn-cgi/trace",
+            "https://example.com\\cdn-cgi\\trace",
+        ] {
+            assert!(is_ip_trace_url(url), "{}", url);
+        }
+        for url in [
+            "https://example.com/cdn-cgi/trace/../x",
+            "https://example.com/cdn-cgi/../trace",
+            "https://example.com/cdn-cgi/trace/...",
+        ] {
+            assert!(!is_ip_trace_url(url), "{}", url);
+        }
+        // httpbin routes that echo the origin.
+        for url in [
+            "https://httpbin.org/delay/0",
+            "https://httpbin.org/gzip",
+            "https://httpbin.org/deflate",
+            "https://httpbin.org/brotli",
+            "https://httpbin.org/stream/1",
+            "https://httpbin.org/redirect/2",
+            "https://httpbin.org/relative-redirect/1",
+            "https://httpbin.org/absolute-redirect/1",
+            "https://httpbin.io/ip",
+        ] {
+            assert!(is_ip_trace_url(url), "{}", url);
+        }
+        // A path with no host still meets the any-host rule.
+        assert!(is_ip_trace_url("/cdn-cgi/trace"));
+        assert!(is_ip_trace_path("", "/cdn-cgi/trace"));
+        assert!(!is_ip_trace_url("/cdn-cgi/l/email-protection"));
+        // Hosts added after review.
+        assert!(is_ip_trace_url("https://geo.brdtest.com/welcome.txt"));
+        assert!(is_ip_trace_url("https://tnedi.me/"));
+    }
+
+    #[test]
+    fn test_canonical_path_prefix() {
+        let canon = |p: &str| {
+            let mut buf = [0u8; PATH_PREFIX_LEN];
+            let (n, t) = canonical_path_prefix(p, &mut buf);
+            (String::from_utf8_lossy(&buf[..n]).into_owned(), t)
+        };
+        assert_eq!(canon(""), (String::new(), false));
+        assert_eq!(canon("/"), (String::new(), false));
+        assert_eq!(canon("/a/b/"), ("/a/b".into(), false));
+        assert_eq!(canon("//A//./b/../c?x"), ("/a/c".into(), false));
+        assert_eq!(canon("/.../x"), ("/.../x".into(), false));
+        let long = "/".to_string() + &"z".repeat(60);
+        let (p, t) = canon(&long);
+        assert!(t);
+        assert_eq!(p.len(), PATH_PREFIX_LEN);
+        let (p, t) = canon(&(long.clone() + "/../ok"));
+        assert_eq!((p.as_str(), t), ("/ok", false));
+        let (p, t) = canon(&(long + "/q/../../ok"));
+        assert_eq!((p.as_str(), t), ("/ok", false));
     }
 
     #[test]
