@@ -1497,6 +1497,22 @@ fn main() -> BuildResult<()> {
         parse_domain_lines(&body, &mut unique_gambling_entries);
     }
 
+    // ----------------------------
+    // HaGeZi — Pop-Up Ads Blocklist (GPLv3)
+    // Targets pop-up ad networks, ranging from annoying to outright malicious.
+    // Complements the existing ShadowWhisperer Ads (small), 1Hosts Lite (small),
+    // and BlockListProject ads (large) feeds with ~72k pop-up-specific domains
+    // not fully covered by those lists. Plain domain format; updated every 8 hours.
+    // (c) hagezi — https://github.com/hagezi/dns-blocklists — GPLv3.
+    // ----------------------------
+    if tier_medium && include_ads {
+        let body = fetch_text(
+            &client,
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/popupads-onlydomains.txt",
+        );
+        parse_domain_lines(&body, &mut unique_ads_entries);
+    }
+
     // ============================================================
     //  LARGE tier sources (comprehensive protection)
     // ============================================================
